@@ -20,7 +20,7 @@
 - 先出方案。说「用 yf-task 整理这四份记录，验证每份条数和合并结果」。
 - 直接开工。说「用 yf-task 直接执行。整理这四份记录，逐份核对条数，再合并」。
 
-每个任务需要定义自己的检查。随包的 `scripts/check_run.py` 可用 Python 3.10 或更新版本审计 JSON 运行记录。真正的并行隔离、命令运行和写入权限由宿主提供。技能说明含运行记录例子和状态含义。
+每个任务需要定义自己的检查。随包的 `scripts/check_run.py` 可用 Python 3.10 或更新版本审计 JSON 运行记录。真正的并行隔离、命令运行和写入权限由宿主提供。[工作流](yf-task/references/workflow.md)含记录示例和状态说明。用 --compact 获取单行 JSON，或用 --stream 让同一进程接收多批事件。
 
 ## 本地验收和打包
 
@@ -29,7 +29,7 @@ python -B -m unittest discover -v -s tests
 python -B tools/build_release.py
 ```
 
-第二条命令将三个 ZIP 输出到 `dist/` 并打印 SHA-256。验收覆盖命名依赖、单元回送、停止条件、不可逆闸门和安装包的路径及字节一致性。
+第二条命令将三个 ZIP 输出到 `dist/` 并生成 SHA256SUMS。验收覆盖命名依赖、单元回送、停止条件、不可逆闸门和安装包的路径及字节一致性。
 
 ## 拆分器简报
 

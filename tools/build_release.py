@@ -18,7 +18,7 @@ LAYOUTS = {
 
 def build(destination):
     source = PROJECT / "yf-task"
-    payload = {name: (source / name).read_bytes() for name in ("SKILL.md", "scripts/check_run.py")}
+    payload = {name: (source / name).read_bytes() for name in ("SKILL.md", "scripts/check_run.py", "references/workflow.md")}
     destination.mkdir(parents=True, exist_ok=True)
     checksums = {}
     with TemporaryDirectory(dir=destination, prefix=".stage-") as staging:
@@ -36,7 +36,9 @@ def build(destination):
                     raise ValueError(f"ZIP 回读内容不一致：{name}")
             checksums[name] = hashlib.sha256(path.read_bytes()).hexdigest()
 
-        for name in LAYOUTS:
+        manifest = Path(staging) / "SHA256SUMS"
+        manifest.write_bytes("".join(f"{digest}  {name}\n" for name, digest in sorted(checksums.items())).encode("ascii"))
+        for name in (*LAYOUTS, manifest.name):
             (Path(staging) / name).replace(destination / name)
     return checksums
 

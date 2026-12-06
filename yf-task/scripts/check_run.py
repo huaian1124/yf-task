@@ -3,7 +3,8 @@
 import argparse
 from graphlib import CycleError, TopologicalSorter
 import json
-from pathlib import Path
+from math import copysign, isfinite
+from pathlib import Path, PurePosixPath
 import sys
 
 
@@ -12,7 +13,7 @@ RISKS = ("local", "shared", "irreversible")
 
 
 def mapping(value, location):
-    if not isinstance(value, dict) or any(not key.strip() for key in value):
+    if not isinstance(value, dict) or any(not isinstance(key, str) or not key.strip() for key in value):
         raise ValueError(f"{location} 必须是键名非空的对象")
     return value
 
@@ -23,6 +24,18 @@ def names(value, location):
     if len(set(value)) != len(value):
         raise ValueError(f"{location} 存在重复项")
     return value
+
+
+def paths(value, location):
+    original = names(value, location)
+    canonical = []
+    for raw in original:
+        path = PurePosixPath(raw.replace("\\", "/"))
+        if (path.is_absolute() or not path.parts or ".." in path.parts
+                or ":" in raw or "\x00" in raw or any(part.endswith((".", " ")) for part in path.parts)):
+            raise ValueError(f"{location} 需要项目内的相对文件路径：{raw}")
+        canonical.append(path.as_posix())
+    return names(canonical, location)
 
 
 def load_graph(trace):
@@ -42,7 +55,7 @@ def load_graph(trace):
             raise ValueError(f"{name} 缺少预先定义的检查条件")
         units[name] = {
             **entry,
-            "scope": names(entry.get("scope"), f"{name}.scope"),
+            "scope": paths(entry.get("scope"), f"{name}.scope"),
             "inputs": mapping(entry.get("inputs", {}), f"{name}.inputs"),
             "outputs": names(entry.get("outputs", []), f"{name}.outputs"),
         }
@@ -55,12 +68,28 @@ def load_graph(trace):
     try:
         order = list(TopologicalSorter(edges).static_order())
     except CycleError as error:
-        raise ValueError("节点依赖图成环") from error
+        raise ValueError("节点依赖图成环：" + " -> ".join(error.args[1])) from error
     return units, order
 
 
 def same_value(expected, actual):
-    return json.dumps(expected, sort_keys=True, allow_nan=False) == json.dumps(actual, sort_keys=True, allow_nan=False)
+    kind = type(expected)
+    if kind is not type(actual):
+        return False
+    if kind is dict:
+        return expected.keys() == actual.keys() and all(same_value(value, actual[key]) for key, value in expected.items())
+    if kind is list:
+        return len(expected) == len(actual) and all(same_value(a, b) for a, b in zip(expected, actual))
+    if kind is float and expected == actual == 0:
+        return copysign(1, expected) == copysign(1, actual)
+    return expected == actual
+
+
+def finite_float(raw):
+    value = float(raw)
+    if not isfinite(value):
+        raise ValueError(f"JSON 数字必须有限：{raw}")
+    return value
 
 
 def fact(check, expected, actual, location):
@@ -78,7 +107,7 @@ def feedback(unit, facts):
 
 
 def inspect_attempt(unit, event, released_outputs, location):
-    changes = names(event.get("changes"), f"{location}/changes")
+    changes = paths(event.get("changes"), f"{location}/changes")
     allowed = [] if unit["risk"] == "irreversible" else unit["scope"]
     if set(changes) - set(allowed):
         return "refuse", [fact("写入范围", allowed, changes, location)]
@@ -119,79 +148,115 @@ def inspect_attempt(unit, event, released_outputs, location):
     return ("await-approval" if unit["risk"] == "irreversible" else "release"), []
 
 
+class RunAudit:
+    def __init__(self, trace, confirmed, source):
+        trace = mapping(trace, source)
+        mode = trace.get("mode", "plan")
+        if mode not in ("plan", "direct"):
+            raise ValueError("mode 必须是 plan 或 direct")
+        self.units, self.order = load_graph(trace)
+        self.source = source
+        self.may_execute = mode == "direct" or confirmed
+        self.decisions = dict.fromkeys(self.units, "ready" if self.may_execute else "plan-only")
+        self.released_outputs = {}
+        self.failure_count = dict.fromkeys(self.units, 0)
+        self.feedback = []
+        self.event_count = 0
+
+    def append(self, events):
+        if not isinstance(events, list):
+            raise ValueError("events 必须是数组")
+        for event in events:
+            location = f"{self.source}#/events/{self.event_count}"
+            event = mapping(event, location)
+            name = event.get("unit")
+            if not isinstance(name, str) or name not in self.units:
+                raise ValueError(f"{location} 指向未规划的单元")
+            unit = self.units[name]
+            if not self.may_execute:
+                decision, facts = "refuse", [fact("方案确认", "已确认", "未确认即执行", location)]
+            elif self.decisions[name] in TERMINAL:
+                decision, facts = "refuse", [fact("停止条件", "停止此单元", self.decisions[name], location)]
+            else:
+                decision, facts = inspect_attempt(unit, event, self.released_outputs, location)
+
+            if decision == "retry":
+                self.failure_count[name] += 1
+                if self.failure_count[name] >= 3:
+                    decision = "replan"
+            self.decisions[name] = decision
+            if decision == "release":
+                self.released_outputs[name] = event.get("outputs", {})
+            else:
+                self.released_outputs.pop(name, None)
+            if facts:
+                self.feedback.append(feedback(unit, facts))
+            self.event_count += 1
+
+    def report(self):
+        # 只在快照中传播下游状态，后续批次仍按原事件顺序审计。
+        decisions = self.decisions.copy()
+        released = set(self.released_outputs)
+        returns = self.feedback.copy()
+        if self.may_execute:
+            for name in self.order:
+                unit = self.units[name]
+                missing = sorted(set(unit["inputs"].values()) - released)
+                if missing and decisions[name] == "ready":
+                    decisions[name] = "wait"
+                elif missing and decisions[name] != "refuse":
+                    decisions[name] = "refuse"
+                    released.discard(name)
+                    returns.append(feedback(unit, [fact("上游放行", [], missing, f"{self.source}#/units/{name}")]))
+        return {
+            "decisions": decisions,
+            "retry": [name for name, decision in decisions.items() if decision == "retry"],
+            "ready": [name for name, decision in decisions.items() if decision in {"ready", "retry"}],
+            "feedback": returns,
+        }
+
+
 def evaluate(trace, confirmed, source):
-    trace = mapping(trace, source)
-    mode = trace.get("mode", "plan")
-    if mode not in ("plan", "direct"):
-        raise ValueError("mode 必须是 plan 或 direct")
-    units, order = load_graph(trace)
-    events = trace.get("events")
-    if not isinstance(events, list):
-        raise ValueError("events 必须是数组")
+    audit = RunAudit(trace, confirmed, source)
+    audit.append(trace.get("events"))
+    return audit.report()
 
-    may_execute = mode == "direct" or confirmed
-    decisions = dict.fromkeys(units, "ready" if may_execute else "plan-only")
-    released_outputs = {}
-    failure_count = dict.fromkeys(units, 0)
-    returns = []
-    for index, event in enumerate(events):
-        location = f"{source}#/events/{index}"
-        event = mapping(event, location)
-        name = event.get("unit")
-        if not isinstance(name, str) or name not in units:
-            raise ValueError(f"{location} 指向未规划的单元")
-        unit = units[name]
-        if not may_execute:
-            decision, facts = "refuse", [fact("方案确认", "已确认", "未确认即执行", location)]
-        elif decisions[name] in TERMINAL:
-            decision, facts = "refuse", [fact("停止条件", "停止此单元", decisions[name], location)]
-        else:
-            decision, facts = inspect_attempt(unit, event, released_outputs, location)
 
-        if decision == "retry":
-            failure_count[name] += 1
-            if failure_count[name] >= 3:
-                decision = "replan"
-        decisions[name] = decision
-        if decision == "release":
-            released_outputs[name] = event.get("outputs", {})
-        else:
-            released_outputs.pop(name, None)
-        if facts:
-            returns.append(feedback(unit, facts))
-
-    if may_execute:
-        for name in order:
-            unit = units[name]
-            missing = sorted(set(unit["inputs"].values()) - released_outputs.keys())
-            if missing and decisions[name] == "ready":
-                decisions[name] = "wait"
-            elif missing and decisions[name] != "refuse":
-                decisions[name] = "refuse"
-                released_outputs.pop(name, None)
-                returns.append(feedback(unit, [fact("上游放行", [], missing, f"{source}#/units/{name}")]))
-    return {
-        "decisions": decisions,
-        "retry": [name for name, decision in decisions.items() if decision == "retry"],
-        "feedback": returns,
-    }
+def parse_json(raw):
+    return json.loads(raw, parse_float=finite_float, parse_constant=finite_float)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("trace", help="UTF-8 JSON 轨迹路径，- 从标准输入读取")
     parser.add_argument("--confirmed", action="store_true", help="仅在用户已确认普通模式方案时传入")
+    parser.add_argument("--compact", action="store_true", help="输出单行 JSON")
+    parser.add_argument("--stream", action="store_true", help="保留已加载的工作图，按 stdin 中的 JSON 数组逐批审计")
     args = parser.parse_args()
+    if args.stream and args.trace == "-":
+        parser.error("--stream 需要单独的工作图文件，stdin 用于事件批次")
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     source = args.trace if args.trace != "-" else "stdin.json"
     try:
         raw = Path(args.trace).read_text(encoding="utf-8-sig") if args.trace != "-" else sys.stdin.buffer.read().decode("utf-8-sig")
-        trace = json.loads(raw)
-        json.dumps(trace, allow_nan=False)
+        trace = parse_json(raw)
+        if args.stream:
+            audit = RunAudit(trace, args.confirmed, source)
+            audit.append(trace.get("events", []))
+            result = audit.report()
+            for line in sys.stdin.buffer:
+                if line.strip():
+                    audit.append(parse_json(line.decode("utf-8")))
+                    result = audit.report()
+                    print(json.dumps(result, ensure_ascii=False, separators=(",", ":")), flush=True)
+            return int("refuse" in result["decisions"].values())
         result = evaluate(trace, args.confirmed, source)
-    except (OSError, ValueError) as error:
-        print(json.dumps({"error": str(error)}))
+    except (OSError, ValueError, RecursionError) as error:
+        print(json.dumps({"error": str(error)}, ensure_ascii=False))
         return 2
-    print(json.dumps(result, indent=2))
+    print(json.dumps(result, ensure_ascii=False, separators=(",", ":")) if args.compact
+          else json.dumps(result, ensure_ascii=False, indent=2))
     return int("refuse" in result["decisions"].values())
 
 

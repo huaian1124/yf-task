@@ -43,7 +43,7 @@ class RunChecks(unittest.TestCase):
             input=json.dumps(trace),
             env={**os.environ, "PYTHONHASHSEED": hash_seed},
             capture_output=True,
-            text=True,
+            encoding="utf-8",
         )
         self.assertEqual(process.returncode, exit_code, process.stderr or process.stdout)
         self.assertTrue(process.stdout, process.stderr or "验证器未返回 JSON")
@@ -165,6 +165,45 @@ class RunChecks(unittest.TestCase):
         units = [unit("A", inputs={"b": "B"}, outputs=["a"]), unit("B", inputs={"a": "A"}, outputs=["b"])]
         result = self.check(units, [], exit_code=2)
         self.assertIn("成环", result["error"])
+
+    def test_compact_reports_ready_units_and_preserves_strict_json_types(self):
+        result = self.check([unit("A"), unit("B"), unit("C")], [receipt("A", True)],
+                            "--compact")
+        self.assertEqual(result["decisions"]["A"], "retry")
+        self.assertEqual(result["ready"], ["A", "B", "C"])
+
+    def test_scope_normalizes_separators_and_rejects_parent_segments(self):
+        result = self.check([unit("A", scope=["dir/file.txt"])],
+                            [receipt("A", changes=[r".\dir\file.txt"])])
+        self.assertEqual(result["decisions"]["A"], "release")
+        result = self.check([unit("A", scope=["../A.txt"])], [], exit_code=2)
+        self.assertIn("scope", result["error"])
+
+    def test_json_rejects_overflow_even_in_unused_fields(self):
+        for value in ("NaN", "Infinity", "1e999"):
+            with self.subTest(value=value):
+                run = subprocess.run([sys.executable, str(CHECKER), "-"],
+                                     input='{"unused":' + value + ',"units":[{"id":"A","risk":"local","scope":[],"checks":{"a":1}}],"events":[]}',
+                                     capture_output=True, encoding="utf-8")
+                self.assertEqual(run.returncode, 2)
+                self.assertIn("有限", json.loads(run.stdout)["error"])
+
+    def test_stream_batches_match_full_replay(self):
+        units = [unit("A", outputs=["snapshot"]), unit("B", inputs={"snapshot": "A"})]
+        batches = [[receipt("A", outputs={"snapshot": 2})],
+                   [receipt("B", 1, inputs={"snapshot": 2}), receipt("B", inputs={"snapshot": 2})]]
+        with tempfile.TemporaryDirectory() as directory:
+            graph = Path(directory) / "plan.json"
+            graph.write_text(json.dumps({"mode": "direct", "units": units, "events": []}), encoding="utf-8")
+            process = subprocess.run(
+                [sys.executable, str(CHECKER), str(graph), "--stream"],
+                input="".join(json.dumps(batch) + "\n" for batch in batches),
+                capture_output=True, encoding="utf-8",
+            )
+        self.assertEqual(process.returncode, 0, process.stderr or process.stdout)
+        first, second = map(json.loads, process.stdout.splitlines())
+        self.assertEqual(first, self.check(units, batches[0]))
+        self.assertEqual(second, self.check(units, [event for batch in batches for event in batch]))
 
 
 if __name__ == "__main__":
