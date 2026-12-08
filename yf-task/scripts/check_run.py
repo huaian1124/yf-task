@@ -1,10 +1,12 @@
 """检查工作图和运行轨迹，计算可放行、须修正和须人工批准的单元。"""
 
 import argparse
+from collections import Counter
 from graphlib import CycleError, TopologicalSorter
 from hashlib import sha256
 import json
 from math import copysign, isfinite
+from os import link
 from pathlib import Path, PurePosixPath
 import re
 import sys
@@ -62,10 +64,11 @@ def load_graph(trace):
             "inputs": mapping(entry.get("inputs", {}), f"{name}.inputs"),
             "outputs": names(entry.get("outputs", []), f"{name}.outputs"),
         }
+    declared = {name: set(unit["outputs"]) for name, unit in units.items() if unit["outputs"]}
     edges = {}
     for name, unit in units.items():
         for output, producer in unit["inputs"].items():
-            if not isinstance(producer, str) or producer not in units or output not in units[producer]["outputs"]:
+            if not isinstance(producer, str) or output not in declared.get(producer, ()):
                 raise ValueError(f"{name} 的依赖 {output} 没有声明过该输出的生产单元")
         edges[name] = list(dict.fromkeys(unit["inputs"].values()))
     try:
@@ -347,6 +350,26 @@ def resume(audit, plan_hash, path, initial_events, append):
         lock.unlink(missing_ok=True)
 
 
+
+def save_summary_report(path, result):
+    payload = (compact_json(result) + "\n").encode("utf-8")
+    staged = None
+    try:
+        with NamedTemporaryFile(dir=path.parent, prefix=".yf-task-report-", delete=False) as stream:
+            staged = Path(stream.name)
+            stream.write(payload)
+        link(staged, path)
+    finally:
+        if staged is not None:
+            staged.unlink(missing_ok=True)
+    return {
+        "report": str(path),
+        "sha256": sha256(payload).hexdigest(),
+        "counts": dict(sorted(Counter(result["decisions"].values()).items())),
+        "feedback_count": len(result["feedback"]),
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("trace", help="UTF-8 JSON 轨迹路径，- 从标准输入读取")
@@ -360,9 +383,13 @@ def main():
     parser.add_argument("--append", type=Path, help="向 --state 追加本次 JSON 事件批")
     parser.add_argument("--verify-evidence", type=Path, metavar="项目目录",
                         help="校验已标注 SHA-256 的证据文件，路径以该目录为根")
+    parser.add_argument("--summary-report", type=Path, metavar="新报告.json",
+                        help="单次审计保留完整报告文件，仅输出状态计数和 SHA-256")
     args = parser.parse_args()
     if (args.state and (args.stream or args.trace == "-")) or (args.append and not args.state):
         parser.error("--state 需要计划路径且用于非流模式，--append 需要 --state")
+    if args.summary_report is not None and (args.state or args.stream):
+        parser.error("--summary-report 用于单次审计")
     if (args.delta or args.final_only) and not args.stream:
         parser.error("--delta 和 --final-only 需要 --stream")
     if args.stream and args.trace == "-":
@@ -401,6 +428,9 @@ def main():
             return int("refuse" in result["decisions"].values())
         else:
             result = evaluate(trace, args.confirmed, source, evidence_root)
+        if args.summary_report is not None:
+            print(compact_json(save_summary_report(args.summary_report, result)))
+            return int("refuse" in result["decisions"].values())
     except (OSError, ValueError, RecursionError) as error:
         print(json.dumps({"error": str(error)}, ensure_ascii=False))
         return 2
