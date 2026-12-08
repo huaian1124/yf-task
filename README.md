@@ -20,7 +20,7 @@
 - 先出方案。说「用 yf-task 整理这四份记录，验证每份条数和合并结果」。
 - 直接开工。说「用 yf-task 直接执行。整理这四份记录，逐份核对条数，再合并」。
 
-每个任务需要定义自己的检查。随包的 `scripts/check_run.py` 可用 Python 3.10 或更新版本审计 JSON 运行记录。真正的并行隔离、命令运行和写入权限由宿主提供。[工作流](yf-task/references/workflow.md)含记录示例和状态说明。用 --compact 获取单行 JSON，或用 --stream 让同一进程接收多批事件。
+每个任务需要定义自己的检查。随包的 `scripts/check_run.py` 可用 Python 3.10 或更新版本审计 JSON 运行记录。真正的并行隔离、命令运行和写入权限由宿主提供。[工作流](yf-task/references/workflow.md)含记录示例和状态说明。批量轨迹可用 --stream --delta 逐批读变化。需要跨调用续跑时使用 --state。证据指定 SHA-256 后可用 --verify-evidence 核对文件。
 
 ## 本地验收和打包
 

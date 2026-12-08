@@ -47,12 +47,22 @@
 按发生顺序追加事件。消费者在事件中用 `"inputs": {"rows": 2}` 记录实际读入值。范围及变更用精确项目相对路径，兼容 Windows 分隔符和 ./，拒绝越界或绝对路径；可用文件哈希标识输出。纯预演的变更列表为空。普通模式用 `"mode": "plan"`，且只在用户确实确认时传入 `--confirmed`。
 
 ```bash
-python scripts/check_run.py run.json
+python scripts/check_run.py run.json --compact
 ```
 
 读取 `decisions` 和 `retry`。ready 给出待执行和可重试单元，是否能同时派发还要检查写入范围和资源。主要状态为 `release`、`retry`、`replan`、`refuse`、`await-approval`。退出码 0 表示完成分类，1 表示有单元违规，2 表示记录无效。运行记录中的字段不能代替用户授权。
 
 多批事件可运行 python scripts/check_run.py plan.json --stream。计划文件含 mode 和 units，可附已有的 events。从标准输入每行送一个 UTF-8 JSON 事件数组，例如 [{"unit":"A","changes":[],"checks":{"count":{"actual":2,"evidence":"a.txt:1-2"}},"outputs":{"rows":2}}]。每批返回累计审计快照，结束输入时按最后一次的决策返回退出码。用 --confirmed 表示已有方案授权。
+
+### 减少批处理输出
+
+在 --stream 后加 --delta，首批含完整决策表，后续使用 d 更新变化项。seq 为已审计事件数。f 默认追加到历史反馈，带 f_from 时以该下标为起点替换余下反馈，支持撤换上游失效产生的临时反馈。ready 仍是当前已就绪或可重试的单元列表。默认的 --stream 每批输出完整快照，--final-only 在关闭标准输入时输出一个完整快照。两项输出开关互斥。
+
+### 持久化续跑与证据核验
+
+用 python scripts/check_run.py plan.json --state run.state.json --append batch.json 追加一批事件。推荐 batch.json 使用 {"from":0,"events":[...]}，from 填本次追加前的事件数。重复发送相同序号会被拒绝，原状态保留。也接受事件数组。省略 --append 时查看当前状态。续跑计划文件的字节、确认模式和证据根目录应与首次运行一致。状态文件是本任务自己的可信运行记录。首次任务完成或人工复核后可按项目约定归档。
+
+加 --verify-evidence <项目目录> 将 evidence 中类似 日志.txt:4-5#sha256=<64位哈希> 的标注与当前文件逐字节核对。路径相对于项目根目录，拒绝越界和指向目录外的链接。未标哈希的证据依旧以原有记录规则审计。续跑只重新核对本批新证据，想重验历史证据请从原始轨迹重放。
 
 ## 4. 闸门规则
 

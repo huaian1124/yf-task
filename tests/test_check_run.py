@@ -206,5 +206,80 @@ class RunChecks(unittest.TestCase):
         self.assertEqual(second, self.check(units, [event for batch in batches for event in batch]))
 
 
+    def test_stream_delta_and_final_only_match_snapshots_after_invalidation(self):
+        units = [unit("A", outputs=["rows"]), unit("B", inputs={"rows": "A"}), unit("C")]
+        a = receipt("A", outputs={"rows": 2})
+        b = receipt("B", inputs={"rows": 2})
+        events = [a, b, receipt("C", 1), a, b]
+        with tempfile.TemporaryDirectory() as directory:
+            graph = Path(directory) / "plan.json"
+            graph.write_text(json.dumps({"mode": "direct", "units": units}), encoding="utf-8")
+            data = "".join(json.dumps([event]) + "\n" for event in events)
+            def stream(*flags):
+                process = subprocess.run([sys.executable, str(CHECKER), str(graph), "--stream", *flags],
+                                         input=data, capture_output=True, encoding="utf-8")
+                self.assertEqual(process.returncode, 1, process.stderr or process.stdout)
+                return [json.loads(line) for line in process.stdout.splitlines()]
+
+            snapshots = stream()
+            deltas = stream("--delta")
+            self.assertEqual(len(deltas), len(snapshots))
+            decisions, feedback = {}, []
+            for sequence, (delta, full) in enumerate(zip(deltas, snapshots), 1):
+                self.assertEqual(delta["seq"], sequence)
+                decisions.update(delta["d"])
+                feedback[delta.get("f_from", len(feedback)):] = delta["f"]
+                self.assertEqual(decisions, full["decisions"])
+                self.assertEqual(feedback, full["feedback"])
+                self.assertEqual(delta["ready"], full["ready"])
+            self.assertEqual(stream("--final-only"), snapshots[-1:])
+
+
+    def test_state_resumes_with_same_result_and_rejects_changed_plan_or_stale_append(self):
+        parent = unit("A", outputs=["rows"])
+        child = unit("B", inputs={"rows": "A"})
+        plan = {"mode": "direct", "units": [parent, child]}
+        a, b = receipt("A", outputs={"rows": 2}), receipt("B", inputs={"rows": 2})
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            graph, state, batch = (root / name for name in ("plan.json", "state.json", "batch.json"))
+            graph.write_text(json.dumps(plan), encoding="utf-8")
+            def run(*options, code=0):
+                result = subprocess.run([sys.executable, str(CHECKER), str(graph), "--state", str(state), *options],
+                                        capture_output=True, encoding="utf-8")
+                self.assertEqual(result.returncode, code, result.stderr or result.stdout)
+                return json.loads(result.stdout)
+
+            batch.write_text(json.dumps({"from": 0, "events": [a]}), encoding="utf-8")
+            run("--append", str(batch))
+            self.assertEqual(run()["ready"], ["B"])
+            batch.write_text(json.dumps({"from": 1, "events": [b]}), encoding="utf-8")
+            self.assertEqual(run("--append", str(batch)), self.check([parent, child], [a, b]))
+            before = state.read_bytes()
+            run("--append", str(batch), code=2)
+            self.assertEqual(state.read_bytes(), before)
+            graph.write_text(json.dumps({**plan, "mode": "plan"}), encoding="utf-8")
+            run(code=2)
+            self.assertEqual(state.read_bytes(), before)
+
+
+    def test_verifies_annotated_evidence_against_project_bytes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            evidence = root / "数值.txt"
+            evidence.write_bytes(b"2")
+            digest = hashlib.sha256(b"2").hexdigest()
+            event = receipt("A", checks={"row_count": {
+                "actual": 2, "evidence": f"数值.txt:1#sha256={digest}",
+            }})
+            self.assertEqual(self.check([unit("A")], [event], "--verify-evidence", folder)["decisions"]["A"], "release")
+            evidence.write_bytes(b"3")
+            result = self.check([unit("A")], [event], "--verify-evidence", folder)
+            self.assertEqual(result["decisions"]["A"], "retry")
+            self.assertEqual(result["feedback"][0]["reason"], ["row_count"])
+            event["checks"]["row_count"]["evidence"] = f"../数值.txt#sha256={digest}"
+            self.assertEqual(self.check([unit("A")], [event], "--verify-evidence", folder)["decisions"]["A"], "retry")
+
+
 if __name__ == "__main__":
     unittest.main()

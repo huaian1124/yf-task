@@ -2,7 +2,7 @@
 name: yf-task
 description: 用「循环 + 图」规划和执行多步骤、可分单元或有发布风险的工作。适用于用户要求先定验收再做、独立并行、只重跑失败单元、按风险放行或明确调用 yf-task 的任务。
 metadata:
-  version: "0.2.0"
+  version: "0.3.0"
 ---
 
 # yf-task
@@ -11,6 +11,6 @@ metadata:
 
 按命名输出连接有依赖的单元。互不依赖且写入或资源互不冲突的单元可隔离并行。宿主只有单上下文时可顺序执行；必须隔离的单元等满足条件再执行。
 
-用 python scripts/check_run.py run.json 审计运行轨迹。--compact 输出单行 JSON。回送只重做失败单元，第三次失败转为重新规划。以确定性证据为准，保留已验收产物、风险闸门和能改进下次拆分的证据。
+用 python scripts/check_run.py run.json --compact 审计轨迹。多批事件优先用 --stream --delta，保存累计状态后可用 --state 续跑。回送只重做失败单元，第三次失败转为重新规划。以确定性证据为准，保留已验收产物、风险闸门和能改进下次拆分的证据。
 
 [七节方案、输入示例、退出码与审计规则](references/workflow.md)
