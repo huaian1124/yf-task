@@ -20,21 +20,37 @@
 - 先出方案。说「用 yf-task 整理这四份记录，验证每份条数和合并结果」。
 - 直接开工。说「用 yf-task 直接执行。整理这四份记录，逐份核对条数，再合并」。
 
-每个任务需要定义自己的检查。随包的 `scripts/check_run.py` 可用 Python 3.10 或更新版本审计 JSON 运行记录。真正的并行隔离、命令运行和写入权限由宿主提供。[工作流](yf-task/references/workflow.md)含记录示例和状态说明。批量轨迹可用 --stream --delta 逐批读变化。需要跨调用续跑时使用 --state。证据指定 SHA-256 后可用 --verify-evidence 核对文件。
+每个任务需要定义自己的检查。随包的 `scripts/check_run.py` 可用 Python 3.10 或更新版本审计 JSON 运行记录。并行隔离、命令运行和写入权限由宿主提供。[工作流、记录示例和状态](yf-task/references/workflow.md)
 
-## 本地验收和打包
+工作流借鉴了 Antigravity 的开工前追问与确认、执行中只读旁问、分支恢复与复盘、团队分工。它们分别落实为范围卡点、单元审计、可恢复轨迹和独立验收。入口按需加载流程，执行时合并独立读取，验收记录每层耗时和证据。[原帖](https://x.com/feishutoday/status/2130931873702682764) · [Antigravity 命令](https://antigravity.google/docs/slash-commands/) · [Agent Skills 分层加载](https://github.com/agentskills/agentskills/blob/main/docs/client-implementation/adding-skills-support.mdx)
+
+### 调用开销
+
+- 单次审计用 `--compact` 读取完整结果，或用 `--summary-report 新报告.json` 只读状态计数、反馈数和报告哈希。需要派发或修正时回读对应证据。报告路径须是已有目录下的新文件，所在文件系统须支持硬链接。
+- 连续批次用 `--stream --delta` 查看变化，只需要最后的完整快照时用 `--stream --final-only`。
+- 跨调用用 `--state` 续跑，带 SHA-256 的证据可用 `--verify-evidence` 核对。
+
+### 分层测试
+
+开发时先运行规则快检，变更命令行、持久化或证据时运行 CLI 回归，发布前从解包后的入口验收。各层的单项计时使用 `--durations 0`（Python 3.12 或更新版本）。
 
 ```bash
-python -B -m unittest discover -v -s tests
+python -B -m unittest discover -s tests -p test_check_run.py --durations 0
+python -B -m unittest discover -s tests -p test_cli.py --durations 0
+python -B -m unittest discover -s tests -p test_build_release.py --durations 0
+```
+
+需要完整回归时，一次发现并运行三层。发布前执行完整回归和打包。
+
+```bash
+python -B -m unittest discover -s tests --durations 0
 python -B tools/build_release.py
 ```
 
-第二条命令将三个 ZIP 输出到 `dist/` 并生成 SHA256SUMS。验收覆盖命名依赖、单元回送、停止条件、不可逆闸门和安装包的路径及字节一致性。
+使用 Python 3.10 或 3.11 时省略 `--durations 0`。打包命令将三个 ZIP 和 `SHA256SUMS` 输出到 `dist/`。验收覆盖命名依赖、单元回送、停止条件、不可逆闸门和安装包的路径及字节一致性。
 
 ## 拆分器简报
 
 - 项目布局均为 `.agents/skills/` 的宿主共用打包单元。每个宿主仍分别记录归档检查、原生加载和实际任务调用。首次验收中 Antigravity 的方案探针有实际回复，DeepSeek Harness 的加载器可读取同一入口，模型请求在凭据检查处停止。
 - 放行节点读取 `decisions`，重试节点读取 `retry`。轨迹解析成功时退出码同为 0，两种队列可不同。解包执行的正反用例覆盖了这一点。
-- 图的遍历保留计划中声明的依赖顺序。变更此代码节点时保留跨哈希种子的回送顺序测试。[验收用例](tests/test_check_run.py)
-
-单次审计只需要把结果概况交给模型时，可加 `--summary-report 新报告.json`。标准输出含各状态计数、反馈条数、完整报告路径与 SHA-256。完整报告保留每条决策和反馈，退出码与默认单次审计一致。输出路径须是尚不存在的文件，父目录须已存在。
+- 图的遍历保留计划中声明的依赖顺序。变更此代码节点时保留跨哈希种子的回送顺序测试。[CLI 回归用例](tests/test_cli.py)

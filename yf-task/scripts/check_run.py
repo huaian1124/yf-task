@@ -6,7 +6,7 @@ from graphlib import CycleError, TopologicalSorter
 from hashlib import sha256
 import json
 from math import copysign, isfinite
-from os import link
+from os import linesep, link
 from pathlib import Path, PurePosixPath
 import re
 import sys
@@ -32,9 +32,8 @@ def names(value, location):
 
 
 def paths(value, location):
-    original = names(value, location)
     canonical = []
-    for raw in original:
+    for raw in names(value, location):
         path = PurePosixPath(raw.replace("\\", "/"))
         if (path.is_absolute() or not path.parts or ".." in path.parts
                 or ":" in raw or "\x00" in raw or any(part.endswith((".", " ")) for part in path.parts)):
@@ -48,6 +47,7 @@ def load_graph(trace):
     if not isinstance(specs, list) or not specs:
         raise ValueError("units 必须含至少一个单元")
     units = {}
+    empty_outputs = frozenset()
     for index, entry in enumerate(specs):
         entry = mapping(entry, f"units[{index}]")
         name = entry.get("id")
@@ -55,27 +55,25 @@ def load_graph(trace):
             raise ValueError(f"units[{index}] 的 id 为空或重复")
         if entry.get("risk") not in RISKS:
             raise ValueError(f"{name} 的 risk 无效")
-        expected = mapping(entry.get("checks"), f"{name}.checks")
-        if not expected:
+        if not mapping(entry.get("checks"), f"{name}.checks"):
             raise ValueError(f"{name} 缺少预先定义的检查条件")
         units[name] = {
             **entry,
             "scope": paths(entry.get("scope"), f"{name}.scope"),
             "inputs": mapping(entry.get("inputs", {}), f"{name}.inputs"),
-            "outputs": names(entry.get("outputs", []), f"{name}.outputs"),
+            "outputs": frozenset(names(entry.get("outputs", []), f"{name}.outputs")) or empty_outputs,
         }
-    declared = {name: set(unit["outputs"]) for name, unit in units.items() if unit["outputs"]}
     edges = {}
     for name, unit in units.items():
         for output, producer in unit["inputs"].items():
-            if not isinstance(producer, str) or output not in declared.get(producer, ()):
+            if not isinstance(producer, str) or producer not in units or output not in units[producer]["outputs"]:
                 raise ValueError(f"{name} 的依赖 {output} 没有声明过该输出的生产单元")
         edges[name] = list(dict.fromkeys(unit["inputs"].values()))
     try:
-        order = list(TopologicalSorter(edges).static_order())
+        upstream = [(name, set(edges[name])) for name in TopologicalSorter(edges).static_order() if edges[name]]
     except CycleError as error:
         raise ValueError("节点依赖图成环：" + " -> ".join(error.args[1])) from error
-    return units, order
+    return units, upstream
 
 
 def same_value(expected, actual):
@@ -103,13 +101,8 @@ def fact(check, expected, actual, location):
 
 
 def feedback(unit, facts):
-    return {
-        "unit": unit["id"],
-        "verdict": "fail",
-        "reason": [item["check"] for item in facts],
-        "evidence": facts,
-        "scope": unit["scope"],
-    }
+    return dict(unit=unit["id"], verdict="fail", reason=[item["check"] for item in facts],
+                evidence=facts, scope=unit["scope"])
 
 
 def verify_evidence(evidence, root):
@@ -135,7 +128,7 @@ def verify_evidence(evidence, root):
 def inspect_attempt(unit, event, released_outputs, location, evidence_root=None):
     changes = paths(event.get("changes"), f"{location}/changes")
     allowed = [] if unit["risk"] == "irreversible" else unit["scope"]
-    if set(changes) - set(allowed):
+    if changes and set(changes).difference(allowed):
         return "refuse", [fact("写入范围", allowed, changes, location)]
 
     parents = unit["inputs"]
@@ -149,8 +142,7 @@ def inspect_attempt(unit, event, released_outputs, location, evidence_root=None)
 
     checks = mapping(event.get("checks"), f"{location}/checks")
     expected = unit["checks"]
-    unexpected = sorted(checks.keys() - expected.keys())
-    if unexpected:
+    if checks.keys() - expected.keys():
         return "refuse", [fact("计划中的检查", sorted(expected), sorted(checks), location)]
 
     failures = []
@@ -171,7 +163,7 @@ def inspect_attempt(unit, event, released_outputs, location, evidence_root=None)
         return "retry", failures
 
     outputs = mapping(event.get("outputs", {}), f"{location}/outputs")
-    if set(outputs) != set(unit["outputs"]):
+    if outputs.keys() != unit["outputs"]:
         return "retry", [fact("输出契约", sorted(unit["outputs"]), sorted(outputs), location)]
     return ("await-approval" if unit["risk"] == "irreversible" else "release"), []
 
@@ -182,7 +174,7 @@ class RunAudit:
         mode = trace.get("mode", "plan")
         if mode not in ("plan", "direct"):
             raise ValueError("mode 必须是 plan 或 direct")
-        self.units, self.order = load_graph(trace)
+        self.units, self.upstream = load_graph(trace)
         self.source = source
         self.evidence_root = evidence_root
         self.may_execute = mode == "direct" or confirmed
@@ -228,35 +220,31 @@ class RunAudit:
         released = set(self.released_outputs)
         returns = self.feedback.copy()
         if self.may_execute:
-            for name in self.order:
-                unit = self.units[name]
-                missing = sorted(set(unit["inputs"].values()) - released)
+            for name, parents in self.upstream:
+                missing = parents - released
                 if missing and decisions[name] == "ready":
                     decisions[name] = "wait"
                 elif missing and decisions[name] != "refuse":
                     decisions[name] = "refuse"
                     released.discard(name)
-                    returns.append(feedback(unit, [fact("上游放行", [], missing, f"{self.source}#/units/{name}")]))
-        return {
-            "decisions": decisions,
-            "retry": [name for name, decision in decisions.items() if decision == "retry"],
-            "ready": [name for name, decision in decisions.items() if decision in {"ready", "retry"}],
-            "feedback": returns,
-        }
+                    evidence = fact("上游放行", [], sorted(missing), f"{self.source}#/units/{name}")
+                    returns.append(feedback(self.units[name], [evidence]))
+        retry = [name for name, decision in decisions.items() if decision == "retry"]
+        ready = [name for name, decision in decisions.items() if decision in {"ready", "retry"}]
+        return dict(decisions=decisions, retry=retry, ready=ready, feedback=returns)
+
+    def state_identity(self, plan_hash):
+        root = str(self.evidence_root) if self.evidence_root is not None else None
+        return dict(schema=1, plan_sha256=plan_hash, may_execute=self.may_execute, evidence_root=root)
 
     def checkpoint(self, plan_hash):
-        return {
-            "schema": 1, "plan_sha256": plan_hash, "may_execute": self.may_execute,
-            "evidence_root": str(self.evidence_root) if self.evidence_root is not None else None,
-            "decisions": self.decisions, "released_outputs": self.released_outputs,
-            "failure_count": self.failure_count, "event_count": self.event_count, "feedback": self.feedback,
-        }
+        return dict(**self.state_identity(plan_hash), decisions=self.decisions, released_outputs=self.released_outputs,
+                    failure_count=self.failure_count, event_count=self.event_count, feedback=self.feedback)
 
     def restore(self, checkpoint, plan_hash):
         data = mapping(checkpoint, "续跑状态")
-        if (data.get("schema") != 1 or data.get("plan_sha256") != plan_hash
-                or data.get("may_execute") is not self.may_execute
-                or data.get("evidence_root") != (str(self.evidence_root) if self.evidence_root is not None else None)):
+        if (data.get("may_execute") is not self.may_execute
+                or any(data.get(key) != value for key, value in self.state_identity(plan_hash).items())):
             raise ValueError("续跑状态的计划哈希、格式或授权与本次调用不匹配")
         decisions = mapping(data.get("decisions"), "状态 decisions")
         outputs = mapping(data.get("released_outputs"), "状态 released_outputs")
@@ -273,19 +261,13 @@ class RunAudit:
         released = {name for name, decision in decisions.items() if decision == "release"}
         if outputs.keys() != released or any(
             self.units[name]["risk"] == "irreversible" or not self.may_execute
-            or mapping(outputs[name], f"状态输出 {name}").keys() != set(self.units[name]["outputs"])
+            or mapping(outputs[name], f"状态输出 {name}").keys() != self.units[name]["outputs"]
             for name in released
         ):
             raise ValueError("续跑状态的放行输出与计划不匹配")
         self.decisions = {name: decisions[name] for name in self.units}
         self.released_outputs, self.failure_count = outputs, failures
         self.event_count, self.feedback = events, history
-
-
-def evaluate(trace, confirmed, source, evidence_root=None):
-    audit = RunAudit(trace, confirmed, source, evidence_root)
-    audit.append(trace.get("events"))
-    return audit.report()
 
 
 def parse_json(raw):
@@ -296,22 +278,32 @@ def compact_json(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
-def stream_delta(previous, current, sequence):
-    decisions = previous["decisions"] if previous is not None else {}
-    before = previous["feedback"] if previous is not None else []
+def stream_delta(previous, current, sequence, stable=0):
+    previous = previous if previous is not None else {"decisions": {}, "feedback": []}
+    decisions, before = previous["decisions"], previous["feedback"]
     after = current["feedback"]
-    # 上游失效生成的快照反馈可能被后续事件替换，按公共前缀修订。
-    prefix = next((i for i, (old, new) in enumerate(zip(before, after)) if old != new),
-                  min(len(before), len(after)))
-    result = {
-        "seq": sequence,
-        "d": {name: value for name, value in current["decisions"].items() if decisions.get(name) != value},
-        "f": after[prefix:],
-        "ready": current["ready"],
-    }
+    # 已审计事件的反馈只追加，快照生成的下游反馈从此前缀之后比较。
+    end = min(len(before), len(after))
+    prefix = next((i for i in range(stable, end) if before[i] != after[i]), end)
+    changed = {name: value for name, value in current["decisions"].items() if decisions.get(name) != value}
+    result = dict(seq=sequence, d=changed, f=after[prefix:], ready=current["ready"])
     if prefix < len(before):
         result["f_from"] = prefix
     return result
+
+
+def write_atomic(path, payload, *, replace=False):
+    stream = NamedTemporaryFile(dir=path.parent, prefix=".yf-task-", delete=False)
+    staged = Path(stream.name)
+    try:
+        with stream:
+            stream.write(payload)
+        if replace:
+            staged.replace(path)
+        else:
+            link(staged, path)
+    finally:
+        staged.unlink(missing_ok=True)
 
 
 def resume(audit, plan_hash, path, initial_events, append):
@@ -322,7 +314,6 @@ def resume(audit, plan_hash, path, initial_events, append):
         lock.touch(exist_ok=False)
     except FileExistsError as error:
         raise ValueError(f"续跑状态正在使用：{path}") from error
-    staged = None
     try:
         present = path.exists()
         if present:
@@ -339,52 +330,36 @@ def resume(audit, plan_hash, path, initial_events, append):
             audit.append(batch)
         result = audit.report()
         if append is not None or not present:
-            with NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False) as stream:
-                staged = Path(stream.name)
-                stream.write(compact_json(audit.checkpoint(plan_hash)) + "\n")
-            staged.replace(path)
+            saved = compact_json(audit.checkpoint(plan_hash)) + linesep
+            write_atomic(path, saved.encode("utf-8"), replace=True)
         return result
     finally:
-        if staged is not None:
-            staged.unlink(missing_ok=True)
         lock.unlink(missing_ok=True)
-
 
 
 def save_summary_report(path, result):
     payload = (compact_json(result) + "\n").encode("utf-8")
-    staged = None
-    try:
-        with NamedTemporaryFile(dir=path.parent, prefix=".yf-task-report-", delete=False) as stream:
-            staged = Path(stream.name)
-            stream.write(payload)
-        link(staged, path)
-    finally:
-        if staged is not None:
-            staged.unlink(missing_ok=True)
-    return {
-        "report": str(path),
-        "sha256": sha256(payload).hexdigest(),
-        "counts": dict(sorted(Counter(result["decisions"].values()).items())),
-        "feedback_count": len(result["feedback"]),
-    }
+    write_atomic(path, payload)
+    counts = dict(sorted(Counter(result["decisions"].values()).items()))
+    return dict(report=str(path), sha256=sha256(payload).hexdigest(),
+                counts=counts, feedback_count=len(result["feedback"]))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("trace", help="UTF-8 JSON 轨迹路径，- 从标准输入读取")
-    parser.add_argument("--confirmed", action="store_true", help="仅在用户已确认普通模式方案时传入")
+    parser.add_argument("--confirmed", action="store_true", help="用户已确认方案")
     parser.add_argument("--compact", action="store_true", help="输出单行 JSON")
-    parser.add_argument("--stream", action="store_true", help="保留已加载的工作图，按 stdin 中的 JSON 数组逐批审计")
+    parser.add_argument("--stream", action="store_true", help="从标准输入逐批审计 JSON 数组")
     stream_output = parser.add_mutually_exclusive_group()
-    stream_output.add_argument("--delta", action="store_true", help="逐批输出变化，首批给出完整决策表")
-    stream_output.add_argument("--final-only", action="store_true", help="结束输入时只输出一次完整快照")
+    stream_output.add_argument("--delta", action="store_true", help="首批完整，之后仅输出变化")
+    stream_output.add_argument("--final-only", action="store_true", help="只输出末态快照")
     parser.add_argument("--state", type=Path, help="保存或续用本地审计状态")
     parser.add_argument("--append", type=Path, help="向 --state 追加本次 JSON 事件批")
     parser.add_argument("--verify-evidence", type=Path, metavar="项目目录",
-                        help="校验已标注 SHA-256 的证据文件，路径以该目录为根")
+                        help="以项目目录为根验证证据哈希")
     parser.add_argument("--summary-report", type=Path, metavar="新报告.json",
-                        help="单次审计保留完整报告文件，仅输出状态计数和 SHA-256")
+                        help="单次审计保存完整报告并输出简报")
     args = parser.parse_args()
     if (args.state and (args.stream or args.trace == "-")) or (args.append and not args.state):
         parser.error("--state 需要计划路径且用于非流模式，--append 需要 --state")
@@ -403,39 +378,34 @@ def main():
         evidence_root = args.verify_evidence.resolve() if args.verify_evidence else None
         if evidence_root is not None and not evidence_root.is_dir():
             raise ValueError("证据项目目录不存在")
-        if args.state:
-            state = args.state.resolve()
-            sources = [Path(args.trace), args.append]
-            if state in {path.resolve() for path in sources if path is not None}:
-                raise ValueError("状态文件路径必须与计划和追加事件文件不同")
-            audit = RunAudit(trace, args.confirmed, source, evidence_root)
+        state = args.state.resolve() if args.state else None
+        if state and state in {path.resolve() for path in (Path(args.trace), args.append) if path is not None}:
+            raise ValueError("状态文件路径必须与计划和追加事件文件不同")
+        audit = RunAudit(trace, args.confirmed, source, evidence_root)
+        if state:
             result = resume(audit, sha256(raw).hexdigest(), state, trace.get("events", []), args.append)
-        elif args.stream:
-            audit = RunAudit(trace, args.confirmed, source, evidence_root)
-            audit.append(trace.get("events", []))
-            result = None
-            for line in sys.stdin.buffer:
-                if line.strip():
-                    audit.append(parse_json(line.decode("utf-8")))
-                    if not args.final_only:
-                        previous, result = result, audit.report()
-                        payload = stream_delta(previous, result, audit.event_count) if args.delta else result
-                        print(compact_json(payload), flush=True)
-            if result is None:
-                result = audit.report()
-            if args.final_only:
-                print(compact_json(result), flush=True)
-            return int("refuse" in result["decisions"].values())
         else:
-            result = evaluate(trace, args.confirmed, source, evidence_root)
+            audit.append(trace.get("events", [] if args.stream else None))
+            result = None
+            for line in sys.stdin.buffer if args.stream else ():
+                if line.isspace():
+                    continue
+                stable = len(audit.feedback) if args.delta and result is not None else 0
+                audit.append(parse_json(line.decode("utf-8")))
+                if not args.final_only:
+                    previous, result = result, audit.report()
+                    delta = stream_delta(previous, result, audit.event_count, stable) if args.delta else result
+                    print(compact_json(delta), flush=True)
+            result = result if result is not None else audit.report()
         if args.summary_report is not None:
             print(compact_json(save_summary_report(args.summary_report, result)))
-            return int("refuse" in result["decisions"].values())
+        elif not args.stream or args.final_only:
+            compact = args.stream or args.compact or not sys.stdout.isatty()
+            print(compact_json(result) if compact else json.dumps(result, ensure_ascii=False, indent=2),
+                  flush=args.stream)
     except (OSError, ValueError, RecursionError) as error:
         print(json.dumps({"error": str(error)}, ensure_ascii=False))
         return 2
-    print(compact_json(result) if args.compact or not sys.stdout.isatty()
-          else json.dumps(result, ensure_ascii=False, indent=2))
     return int("refuse" in result["decisions"].values())
 
 
