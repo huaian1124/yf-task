@@ -105,7 +105,7 @@ def feedback(unit, facts):
                 evidence=facts, scope=unit["scope"])
 
 
-def verify_evidence(evidence, root):
+def verify_evidence(evidence, root, digests=None):
     if "#sha256=" not in evidence:
         return True
     match = re.fullmatch(r"(.+?)(?::[0-9]+(?:-[0-9]+)?)?#sha256=([0-9a-fA-F]{64})", evidence)
@@ -116,16 +116,20 @@ def verify_evidence(evidence, root):
         path = (root / relative).resolve()
         if not path.is_relative_to(root) or not path.is_file():
             return False
-        digest = sha256()
-        with path.open("rb") as stream:
-            for block in iter(lambda: stream.read(131072), b""):
-                digest.update(block)
-        return digest.hexdigest() == match[2].lower()
+        if digests is None:
+            digests = {}
+        if path not in digests:
+            digest = sha256()
+            with path.open("rb") as stream:
+                for block in iter(lambda: stream.read(131072), b""):
+                    digest.update(block)
+            digests[path] = digest.hexdigest()
+        return digests[path] == match[2].lower()
     except (OSError, RuntimeError, ValueError):
         return False
 
 
-def inspect_attempt(unit, event, released_outputs, location, evidence_root=None):
+def inspect_attempt(unit, event, released_outputs, location, evidence_root=None, require_hashes=False):
     changes = paths(event.get("changes"), f"{location}/changes")
     allowed = [] if unit["risk"] == "irreversible" else unit["scope"]
     if changes and set(changes).difference(allowed):
@@ -146,6 +150,7 @@ def inspect_attempt(unit, event, released_outputs, location, evidence_root=None)
         return "refuse", [fact("计划中的检查", sorted(expected), sorted(checks), location)]
 
     failures = []
+    digests = {}
     for check, target in expected.items():
         saved = checks.get(check)
         if not isinstance(saved, dict) or "actual" not in saved:
@@ -157,7 +162,9 @@ def inspect_attempt(unit, event, released_outputs, location, evidence_root=None)
             failures.append(fact(check, {"actual": target, "evidence": "来源定位"}, saved, f"{location}/checks"))
         elif not same_value(target, actual):
             failures.append(fact(check, target, actual, evidence))
-        elif evidence_root is not None and not verify_evidence(evidence, evidence_root):
+        elif require_hashes and "#sha256=" not in evidence:
+            failures.append(fact(check, "项目内文件#sha256=摘要", "缺少证据哈希", evidence))
+        elif evidence_root is not None and not verify_evidence(evidence, evidence_root, digests):
             failures.append(fact(check, "有效的项目内证据哈希", "证据不存在或哈希不符", evidence))
     if failures:
         return "retry", failures
@@ -169,13 +176,16 @@ def inspect_attempt(unit, event, released_outputs, location, evidence_root=None)
 
 
 class RunAudit:
-    def __init__(self, trace, confirmed, source, evidence_root=None):
+    def __init__(self, trace, confirmed, source, evidence_root=None, require_hashes=False):
         trace = mapping(trace, source)
         mode = trace.get("mode", "plan")
         if mode not in ("plan", "direct"):
             raise ValueError("mode 必须是 plan 或 direct")
         self.units, self.upstream = load_graph(trace)
         self.source = source
+        if require_hashes and evidence_root is None:
+            raise ValueError("严格核验需要证据根目录")
+        self.require_hashes = require_hashes
         self.evidence_root = evidence_root
         self.may_execute = mode == "direct" or confirmed
         self.decisions = dict.fromkeys(self.units, "ready" if self.may_execute else "plan-only")
@@ -200,7 +210,8 @@ class RunAudit:
             elif self.decisions[name] in TERMINAL:
                 decision, facts = "refuse", [fact("停止条件", "停止此单元", self.decisions[name], location)]
             else:
-                decision, facts = inspect_attempt(unit, event, self.released_outputs, location, self.evidence_root)
+                decision, facts = inspect_attempt(unit, event, self.released_outputs, location,
+                                                  self.evidence_root, self.require_hashes)
 
             if decision == "retry":
                 self.failure_count[name] += 1
@@ -242,7 +253,8 @@ class RunAudit:
 
     def state_identity(self, plan_hash):
         root = str(self.evidence_root) if self.evidence_root is not None else None
-        return dict(schema=1, plan_sha256=plan_hash, may_execute=self.may_execute, evidence_root=root)
+        return dict(schema=2 if self.require_hashes else 1, plan_sha256=plan_hash,
+                    may_execute=self.may_execute, evidence_root=root)
 
     def checkpoint(self, plan_hash):
         return dict(**self.state_identity(plan_hash), decisions=self.decisions, released_outputs=self.released_outputs,
@@ -289,10 +301,13 @@ class RunAudit:
             evidence = mapping(data.get("evidence", {}), "状态 evidence")
             if evidence.keys() != released | pending:
                 raise ValueError("续跑状态缺少证据索引，请用原计划和完整事件重放")
+            digests = {}
             for name, records in evidence.items():
-                if not isinstance(records, list) or any(
+                if not isinstance(records, list) or (self.require_hashes and len(records) != len(self.units[name]["checks"])):
+                    raise ValueError(f"{name} 的历史证据清单不完整")
+                if any(
                     not isinstance(item, str) or "#sha256=" not in item
-                    or not verify_evidence(item, self.evidence_root) for item in records
+                    or not verify_evidence(item, self.evidence_root, digests) for item in records
                 ):
                     raise ValueError(f"{name} 的历史证据失效，请重新审计")
             self.evidence = evidence
@@ -394,8 +409,11 @@ def main():
     stream_output.add_argument("--final-only", action="store_true", help="只输出末态快照")
     parser.add_argument("--state", type=Path, help="保存或续用本地审计状态")
     parser.add_argument("--append", type=Path, help="向 --state 追加本次 JSON 事件批")
-    parser.add_argument("--verify-evidence", type=Path, metavar="项目目录",
-                        help="以项目目录为根验证证据哈希")
+    verification = parser.add_mutually_exclusive_group()
+    verification.add_argument("--verify-evidence", type=Path, metavar="项目目录",
+                              help="核验已标注的证据哈希，允许文字定位")
+    verification.add_argument("--require-hashes", type=Path, metavar="项目目录",
+                              help="每项检查都须提供可验证的项目内文件哈希")
     parser.add_argument("--summary-report", type=Path, metavar="新报告.json",
                         help="单次审计保存完整报告并输出简报")
     args = parser.parse_args()
@@ -413,13 +431,14 @@ def main():
     try:
         raw = Path(args.trace).read_bytes() if args.trace != "-" else sys.stdin.buffer.read()
         trace = parse_json(raw.decode("utf-8-sig"))
-        evidence_root = args.verify_evidence.resolve() if args.verify_evidence else None
+        root = args.verify_evidence or args.require_hashes
+        evidence_root = root.resolve() if root else None
         if evidence_root is not None and not evidence_root.is_dir():
             raise ValueError("证据项目目录不存在")
         state = args.state.resolve() if args.state else None
         if state and state in {path.resolve() for path in (Path(args.trace), args.append) if path is not None}:
             raise ValueError("状态文件路径必须与计划和追加事件文件不同")
-        audit = RunAudit(trace, args.confirmed, source, evidence_root)
+        audit = RunAudit(trace, args.confirmed, source, evidence_root, args.require_hashes is not None)
         if state:
             result = resume(audit, sha256(raw).hexdigest(), state, trace.get("events", []), args.append)
         else:

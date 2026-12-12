@@ -166,6 +166,47 @@ class CliChecks(unittest.TestCase):
                 state.write_text(json.dumps(data), encoding="utf-8")
                 self.invoke(graph, "--state", state, code=2)
 
+    def test_required_hashes_apply_to_each_check_and_stream(self):
+        log = self.root / "log.txt"
+        log.write_bytes(b"ok")
+        digest = sha256(b"ok").hexdigest()
+        event = receipt("A")
+        event["checks"]["row_count"]["evidence"] = "log.txt#sha256=" + digest
+        first = self.plan([unit("A")], events=[receipt("A")])
+        result, = self.invoke(first, "--verify-evidence", self.root)
+        self.assertEqual(result["decisions"], {"A": "release"})
+        result, = self.invoke(first, "--require-hashes", self.root)
+        self.assertEqual(result["decisions"], {"A": "retry"})
+        data = json.dumps([event]) + "\n"
+        last, = self.invoke(first, "--require-hashes", self.root, "--stream", "--final-only", data=data)
+        self.assertEqual(last["decisions"], {"A": "release"})
+
+        combined = unit("A", checks={"row_count": 2, "other": 1})
+        event["checks"]["other"] = {"actual": 1, "evidence": "文字定位"}
+        mixed = self.plan([combined], events=[event])
+        refused, = self.invoke(mixed, "--require-hashes", self.root)
+        self.assertEqual(refused["decisions"], {"A": "retry"})
+        self.assertEqual(refused["feedback"][0]["reason"], ["other"])
+
+    def test_evidence_mode_bound_to_state(self):
+        state = self.root / "state.json"
+        log = self.root / "log.txt"
+        log.write_bytes(b"complete")
+        digest = sha256(log.read_bytes()).hexdigest()
+        event = receipt("A")
+        event["checks"]["row_count"]["evidence"] = "log.txt#sha256=" + digest
+        graph = self.plan([unit("A")], events=[event])
+        args = (graph, "--state", state)
+        first = self.invoke(*args, "--require-hashes", self.root)
+        self.assertEqual(first, self.invoke(*args, "--require-hashes", self.root))
+        saved = state.read_bytes()
+        self.invoke(*args, "--verify-evidence", self.root, code=2)
+        self.assertEqual(saved, state.read_bytes())
+        invalid = json.loads(saved)
+        invalid["evidence"]["A"] = []
+        state.write_text(json.dumps(invalid), encoding="utf-8")
+        self.invoke(*args, "--require-hashes", self.root, code=2)
+
     def test_cli_verifies_evidence_root(self):
         evidence = self.root / "证据.txt"
         evidence.write_bytes(b"ok")

@@ -3,6 +3,7 @@ from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -140,6 +141,29 @@ class RunChecks(unittest.TestCase):
         for value in ("NaN", "Infinity", "-Infinity", "1e999"):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "有限"):
                 checker.parse_json('{"unused":' + value + ',"units":[],"events":[]}')
+
+    def test_each_attempt_reads_shared_evidence_once_and_compares_every_digest(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            source = root / "evidence.txt"
+            source.write_bytes(b"one\ntwo")
+            digest = hashlib.sha256(source.read_bytes()).hexdigest()
+            checks = {str(n): {"actual": n, "evidence": f"evidence.txt:{n}#sha256={digest}"} for n in (1, 2)}
+            units = [unit("A", checks={"1": 1, "2": 2})]
+            original = Path.open
+            reads = []
+
+            def counted(path, *args, **kwargs):
+                reads.append(path)
+                return original(path, *args, **kwargs)
+
+            with patch.object(Path, "open", counted):
+                self.assertEqual(audit_result(units, [receipt("A", checks=checks)],
+                                              evidence_root=root)["decisions"]["A"], "release")
+            self.assertEqual(reads, [source])
+            checks["2"]["evidence"] = "evidence.txt:2#sha256=" + "0" * 64
+            self.assertEqual(audit_result(units, [receipt("A", checks=checks)],
+                                          evidence_root=root)["decisions"]["A"], "retry")
 
     def test_verifies_annotated_evidence_against_project_bytes(self):
         with TemporaryDirectory() as folder:
