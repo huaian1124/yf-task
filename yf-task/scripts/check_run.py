@@ -183,6 +183,7 @@ class RunAudit:
         self.failure_count = dict.fromkeys(self.units, 0)
         self.feedback = []
         self.event_count = 0
+        self.evidence = {}
 
     def append(self, events):
         if not isinstance(events, list):
@@ -210,6 +211,12 @@ class RunAudit:
                 self.released_outputs[name] = event.get("outputs", {})
             else:
                 self.released_outputs.pop(name, None)
+            if self.evidence_root is not None:
+                if decision in {"release", "await-approval"}:
+                    self.evidence[name] = [record["evidence"] for record in event["checks"].values()
+                                           if "#sha256=" in record["evidence"]]
+                else:
+                    self.evidence.pop(name, None)
             if facts:
                 self.feedback.append(feedback(unit, facts))
             self.event_count += 1
@@ -239,12 +246,12 @@ class RunAudit:
 
     def checkpoint(self, plan_hash):
         return dict(**self.state_identity(plan_hash), decisions=self.decisions, released_outputs=self.released_outputs,
-                    failure_count=self.failure_count, event_count=self.event_count, feedback=self.feedback)
+                    failure_count=self.failure_count, event_count=self.event_count, feedback=self.feedback,
+                    evidence=self.evidence)
 
     def restore(self, checkpoint, plan_hash):
         data = mapping(checkpoint, "续跑状态")
-        if (data.get("may_execute") is not self.may_execute
-                or any(data.get(key) != value for key, value in self.state_identity(plan_hash).items())):
+        if any(key not in data or not same_value(value, data[key]) for key, value in self.state_identity(plan_hash).items()):
             raise ValueError("续跑状态的计划哈希、格式或授权与本次调用不匹配")
         decisions = mapping(data.get("decisions"), "状态 decisions")
         outputs = mapping(data.get("released_outputs"), "状态 released_outputs")
@@ -259,19 +266,50 @@ class RunAudit:
                 or len(history) > events or any(not isinstance(item, dict) for item in history)):
             raise ValueError("续跑状态的单元、决策或计数无效")
         released = {name for name, decision in decisions.items() if decision == "release"}
+        pending = {name for name, decision in decisions.items() if decision == "await-approval"}
+        refused = sum(value == "refuse" for value in decisions.values())
+        if (events < len(history) + len(released) + len(pending)
+                or len(history) < sum(failures.values()) + refused):
+            raise ValueError("续跑状态的事件数与反馈或已通过单元不符")
+        for name, decision in decisions.items():
+            count = failures[name]
+            if ((decision == "await-approval" and self.units[name]["risk"] != "irreversible")
+                    or (decision in {"ready", "plan-only"} and count)
+                    or (decision == "retry" and count not in (1, 2))
+                    or (decision == "replan" and count != 3)
+                    or (count == 3 and decision not in {"replan", "refuse"})):
+                raise ValueError(f"{name} 的续跑决策与风险或失败次数不符")
         if outputs.keys() != released or any(
             self.units[name]["risk"] == "irreversible" or not self.may_execute
             or mapping(outputs[name], f"状态输出 {name}").keys() != self.units[name]["outputs"]
             for name in released
         ):
             raise ValueError("续跑状态的放行输出与计划不匹配")
+        if self.evidence_root is not None:
+            evidence = mapping(data.get("evidence", {}), "状态 evidence")
+            if evidence.keys() != released | pending:
+                raise ValueError("续跑状态缺少证据索引，请用原计划和完整事件重放")
+            for name, records in evidence.items():
+                if not isinstance(records, list) or any(
+                    not isinstance(item, str) or "#sha256=" not in item
+                    or not verify_evidence(item, self.evidence_root) for item in records
+                ):
+                    raise ValueError(f"{name} 的历史证据失效，请重新审计")
+            self.evidence = evidence
         self.decisions = {name: decisions[name] for name in self.units}
         self.released_outputs, self.failure_count = outputs, failures
         self.event_count, self.feedback = events, history
 
 
+def unique_fields(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("JSON 对象含重复字段")
+    return result
+
+
 def parse_json(raw):
-    return json.loads(raw, parse_float=finite_float, parse_constant=finite_float)
+    return json.loads(raw, parse_float=finite_float, parse_constant=finite_float, object_pairs_hook=unique_fields)
 
 
 def compact_json(value):

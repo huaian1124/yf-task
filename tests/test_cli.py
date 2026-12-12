@@ -125,6 +125,47 @@ class CliChecks(unittest.TestCase):
         self.assertFalse(report.exists())
         self.assertIn("error", result)
 
+    def test_duplicate_json_keys_never_change_execution_mode(self):
+        data = json.dumps({"mode": "direct", "units": [unit("A")], "events": [receipt("A")]})
+        error, = self.invoke("-", data='{"mode":"plan",' + data[1:], code=2)
+        self.assertIn("重复", error["error"])
+
+    def test_resume_detects_changed_evidence_and_preserves_state(self):
+        log = self.root / "result.txt"
+        log.write_bytes(b"ok")
+        event = receipt("A")
+        event["checks"]["row_count"]["evidence"] = "result.txt#sha256=" + sha256(b"ok").hexdigest()
+        graph = self.plan([unit("A")], events=[event])
+        state = self.root / "state.json"
+        args = (graph, "--state", state, "--verify-evidence", self.root)
+        initial = self.invoke(*args)
+        self.assertEqual(initial[0]["decisions"], {"A": "release"})
+        self.assertEqual(self.invoke(*args), initial)
+        saved = state.read_bytes()
+        legacy = json.loads(saved)
+        legacy.pop("evidence")
+        state.write_text(json.dumps(legacy), encoding="utf-8")
+        self.invoke(*args, code=2)
+        state.write_bytes(saved)
+        log.write_bytes(b"changed")
+        self.invoke(*args, code=2)
+        self.assertEqual(state.read_bytes(), saved)
+
+    def test_cannot_restore_impossible_decisions(self):
+        for risk, decision, failures in (("local", "await-approval", 0),
+                                         ("irreversible", "retry", 3), ("local", "release", 0)):
+            with self.subTest(decision=decision):
+                graph = self.plan([unit("A", risk)])
+                state = self.root / (decision + ".json")
+                self.invoke(graph, "--state", state)
+                data = json.loads(state.read_bytes())
+                data["decisions"]["A"] = decision
+                data["failure_count"]["A"] = failures
+                if decision == "release":
+                    data["released_outputs"]["A"] = {}
+                state.write_text(json.dumps(data), encoding="utf-8")
+                self.invoke(graph, "--state", state, code=2)
+
     def test_cli_verifies_evidence_root(self):
         evidence = self.root / "证据.txt"
         evidence.write_bytes(b"ok")
